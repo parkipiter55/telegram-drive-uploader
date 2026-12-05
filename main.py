@@ -14,9 +14,8 @@ from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyb
 import urllib3
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-# تنظیمات ثابت و محیطی
-ADMIN_ID = 7042880676  # فقط شما دسترسی استفاده از ربات را دارید
-LINK_SECRET = "ParsaLinkSecret2026"  # کلید امضای لینک‌های زمان‌دار و رمزدار (با کلودفلر یکی است)
+ADMIN_ID = 7042880676
+LINK_SECRET = "ParsaLinkSecret2026"
 
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
@@ -42,9 +41,8 @@ asyncio.set_event_loop(loop)
 app = Client("sessions/my_bot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN, workers=4)
 
 transfer_semaphore = asyncio.Semaphore(1)
-CHUNK_SIZE = 4 * 1024 * 1024  # 4 مگابایت
+CHUNK_SIZE = 4 * 1024 * 1024
 
-# وضعیت موقت برای تغییر نام فایل و گذاشتن رمز روی لینک
 pending_files = {}
 user_state = {}
 
@@ -57,6 +55,13 @@ MENU_TEXTS = {"📂 لیست فایل‌ها", "📊 وضعیت حافظه", "�
 
 def is_admin(user):
     return user is not None and user.id == ADMIN_ID
+
+def to_english_digits(text: str) -> str:
+    persian = "۰۱۲۳۴۵۶۷۸۹"
+    arabic = "٠١٢٣٤٥٦٧٨٩"
+    for i in range(10):
+        text = text.replace(persian[i], str(i)).replace(arabic[i], str(i))
+    return text
 
 def make_hmac(msg: str) -> str:
     return hmac.new(LINK_SECRET.encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).hexdigest()[:16]
@@ -189,6 +194,29 @@ async def stream_telegram_to_drive(file_id, file_size, upload_url, status_msg):
 
     return final_res
 
+def build_exp_prompt(unit: str):
+    if unit == "minutes":
+        text = (
+            "⏳ **ساخت لینک زمان‌دار**\n\n"
+            "⏱️ مقیاس فعلی: **دقیقه**\n\n"
+            "لطفاً مدت زمان اعتبار لینک را به **عدد** تایپ و ارسال کنید (مثلاً `15` یا `90`):"
+        )
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔄 تغییر مقیاس به: ساعت", callback_data="set_unit_hours")],
+            [InlineKeyboardButton("❌ لغو", callback_data="cancel_state")]
+        ])
+    else:
+        text = (
+            "⏳ **ساخت لینک زمان‌دار**\n\n"
+            "🕒 مقیاس فعلی: **ساعت**\n\n"
+            "لطفاً مدت زمان اعتبار لینک را به **عدد** تایپ و ارسال کنید (مثلاً `2` یا `24`):"
+        )
+        kb = InlineKeyboardMarkup([
+            [InlineKeyboardButton("🔄 تغییر مقیاس به: دقیقه", callback_data="set_unit_minutes")],
+            [InlineKeyboardButton("❌ لغو", callback_data="cancel_state")]
+        ])
+    return text, kb
+
 async def run_upload_job(item, final_filename, status_msg):
     file_id = item["file_id"]
     file_size = item["file_size"]
@@ -242,7 +270,7 @@ async def run_upload_job(item, final_filename, status_msg):
                 kb.append([InlineKeyboardButton("⚡ دانلود پرسرعت (کلودفلر)", url=cf_dl_link)])
                 kb.append([InlineKeyboardButton("📥 لینک گوگل درایو (عمومی)", url=drive_link)])
                 kb.append([
-                    InlineKeyboardButton("⏳ لینک زمان‌دار (۲۴ ساعته)", callback_data=f"exp24_{drive_id}"[:64]),
+                    InlineKeyboardButton("⏳ لینک زمان‌دار", callback_data=f"exp_{drive_id}"[:64]),
                     InlineKeyboardButton("🔐 لینک رمزدار", callback_data=f"lock_{drive_id}"[:64])
                 ])
                 kb.append([InlineKeyboardButton("❌ حذف فوری فایل", callback_data=f"del_{drive_id}"[:64])])
@@ -273,7 +301,7 @@ async def start_command(client, message):
     user_state.pop(ADMIN_ID, None)
     welcome = (
         "👋 **به ربات اختصاصی پارسا خوش آمدید!**\n\n"
-        "هر فایل یا فیلمی (تا **۲ گیگابایت**) را بفرستید؛ اول نام دلخواه را از شما می‌پرسیم و بعد مستقیم به گوگل درایو منتقل می‌کنیم."
+        "هر فایل یا فیلمی (تا **۲ گیگابایت**) را بفرستید؛ اول نام دلخواه را می‌پرسیم و بعد مستقیم به گوگل درایو منتقل می‌کنیم."
     )
     keyboard = ReplyKeyboardMarkup([
         ["📂 لیست فایل‌ها", "📊 وضعیت حافظه"],
@@ -286,8 +314,8 @@ async def help_handler(client, message):
     if not is_admin(message.from_user): return
     await message.reply_text(
         "🚀 **راهنما:**\n"
-        "۱. فایل را بفرستید و نام دلخواه را وارد کنید (یا ادامه با همان نام را بزنید).\n"
-        "۲. زیر لینک نهایی می‌توانید لینک **زمان‌دار ۲۴ ساعته** یا **رمزدار** بسازید.\n"
+        "۱. فایل را بفرستید و نام دلخواه را وارد کنید.\n"
+        "۲. زیر لینک نهایی می‌توانید لینک **زمان‌دار (ساعت/دقیقه)** یا **رمزدار** بسازید.\n"
         "۳. در بخش «📂 لیست فایل‌ها» فایل‌ها از بیشترین حجم مرتب شده‌اند."
     )
 
@@ -346,7 +374,6 @@ async def list_files_handler(client, message):
     except Exception as e:
         await status.edit_text(f"❌ خطای سیستم: `{str(e)}`")
 
-# مرحله اول دریافت فایل: پرسیدن اسم دلخواه
 @app.on_message(filters.document | filters.video | filters.audio)
 async def ask_filename_handler(client, message):
     if not is_admin(message.from_user):
@@ -392,7 +419,6 @@ async def ask_filename_handler(client, message):
         reply_markup=kb
     )
 
-# دریافت متن برای تغییر نام فایل یا وارد کردن رمز لینک
 @app.on_message(filters.text & ~filters.command("start"))
 async def text_state_handler(client, message):
     if not is_admin(message.from_user): return
@@ -429,12 +455,59 @@ async def text_state_handler(client, message):
             f"🎬 **لینک تماشای آنلاین رمزدار (مخصوص فیلم):**\n`{watch_locked}`"
         )
 
-@app.on_callback_query(filters.regex(r"^(go_|cancel_)"))
-async def handle_pending_buttons(client, callback_query):
+    elif state["mode"] == "exp_time":
+        num_str = to_english_digits(txt).replace(",", ".")
+        try:
+            val = float(num_str)
+            if val <= 0:
+                raise ValueError()
+        except ValueError:
+            return await message.reply_text("❌ لطفاً فقط یک عدد مثبت و معتبر بفرستید (مثلاً `2` یا `30`).")
+
+        drive_id = state["drive_id"]
+        unit = state["unit"]
+        user_state.pop(ADMIN_ID, None)
+
+        seconds = int(val * 60) if unit == "minutes" else int(val * 3600)
+        if seconds < 10:
+            seconds = 10
+        unit_fa = "دقیقه" if unit == "minutes" else "ساعت"
+        display_val = int(val) if val.is_integer() else val
+
+        exp = int(time.time()) + seconds
+        sig = make_hmac(f"{drive_id}:{exp}")
+        dl_exp = f"{CUSTOM_DOMAIN}/dl/{drive_id}?exp={exp}&sig={sig}"
+        watch_exp = f"{CUSTOM_DOMAIN}/watch/{drive_id}?exp={exp}&sig={sig}"
+
+        await message.reply_text(
+            f"⏳ **لینک زمان‌دار با موفقیت ساخته شد!**\n"
+            f"🕒 مدت اعتبار: **{display_val} {unit_fa}**\n\n"
+            f"⚡ **لینک دانلود پرسرعت:**\n`{dl_exp}`\n\n"
+            f"🎬 **لینک تماشای آنلاین (مخصوص فیلم):**\n`{watch_exp}`"
+        )
+
+@app.on_callback_query(filters.regex(r"^(go_|cancel_|set_unit_)"))
+async def handle_state_buttons(client, callback_query):
     if not is_admin(callback_query.from_user):
         return await callback_query.answer("⛔ دسترسی ندارید", show_alert=True)
 
     data = callback_query.data
+
+    if data == "cancel_state":
+        user_state.pop(ADMIN_ID, None)
+        await callback_query.answer("لغو شد")
+        return await callback_query.message.edit_text("❌ عملیات لغو شد.")
+
+    if data in ("set_unit_minutes", "set_unit_hours"):
+        state = user_state.get(ADMIN_ID)
+        if not state or state.get("mode") != "exp_time":
+            return await callback_query.answer("این فرم منقضی شده است.", show_alert=True)
+        new_unit = "minutes" if data == "set_unit_minutes" else "hours"
+        state["unit"] = new_unit
+        text, kb = build_exp_prompt(new_unit)
+        await callback_query.answer("مقیاس تغییر کرد!")
+        return await callback_query.message.edit_text(text, reply_markup=kb)
+
     if data.startswith("cancel_"):
         pid = data.replace("cancel_", "", 1)
         pending_files.pop(pid, None)
@@ -453,25 +526,18 @@ async def handle_pending_buttons(client, callback_query):
     await callback_query.answer("شروع انتقال...")
     asyncio.create_task(run_upload_job(item, item["orig_name"], callback_query.message))
 
-@app.on_callback_query(filters.regex(r"^(exp24_|lock_)"))
+@app.on_callback_query(filters.regex(r"^(exp_|lock_)"))
 async def handle_special_links(client, callback_query):
     if not is_admin(callback_query.from_user):
         return await callback_query.answer("⛔ دسترسی ندارید", show_alert=True)
 
     data = callback_query.data
-    if data.startswith("exp24_"):
-        drive_id = data.replace("exp24_", "", 1)
-        exp = int(time.time()) + 86400  # 24 ساعت
-        sig = make_hmac(f"{drive_id}:{exp}")
-        dl_exp = f"{CUSTOM_DOMAIN}/dl/{drive_id}?exp={exp}&sig={sig}"
-        watch_exp = f"{CUSTOM_DOMAIN}/watch/{drive_id}?exp={exp}&sig={sig}"
-
-        await callback_query.answer("لینک ۲۴ ساعته ساخته شد!")
-        await callback_query.message.reply_text(
-            f"⏳ **لینک زمان‌دار (معتبر برای ۲۴ ساعت):**\n\n"
-            f"⚡ **دانلود پرسرعت:**\n`{dl_exp}`\n\n"
-            f"🎬 **تماشای آنلاین (مخصوص فیلم):**\n`{watch_exp}`"
-        )
+    if data.startswith("exp_"):
+        drive_id = data.replace("exp_", "", 1)
+        user_state[ADMIN_ID] = {"mode": "exp_time", "drive_id": drive_id, "unit": "hours"}
+        text, kb = build_exp_prompt("hours")
+        await callback_query.answer()
+        await callback_query.message.reply_text(text, reply_markup=kb)
 
     elif data.startswith("lock_"):
         drive_id = data.replace("lock_", "", 1)
@@ -506,7 +572,7 @@ async def handle_file_management(client, callback_query):
         [InlineKeyboardButton("⚡ دانلود پرسرعت (کلودفلر)", url=f"{CUSTOM_DOMAIN}/dl/{drive_id}")],
         [InlineKeyboardButton("📥 لینک گوگل درایو (عمومی)", url=f"https://drive.google.com/uc?export=download&id={drive_id}")],
         [
-            InlineKeyboardButton("⏳ لینک زمان‌دار (۲۴ ساعته)", callback_data=f"exp24_{drive_id}"[:64]),
+            InlineKeyboardButton("⏳ لینک زمان‌دار", callback_data=f"exp_{drive_id}"[:64]),
             InlineKeyboardButton("🔐 لینک رمزدار", callback_data=f"lock_{drive_id}"[:64])
         ],
         [InlineKeyboardButton("❌ حذف کامل این فایل", callback_data=f"del_{drive_id}"[:64])],
