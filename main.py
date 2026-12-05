@@ -1,218 +1,310 @@
-import asyncio
-import json
-import logging
-import mimetypes
 import os
 import re
-from urllib.parse import quote
+import math
+import time
+import asyncio
+import threading
+import requests
+import uvicorn
+from fastapi import FastAPI
+from pyrogram import Client, filters, idle
+from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup
+import urllib3
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-import aiohttp
-from telethon import TelegramClient, events
-from telethon.tl.types import DocumentAttributeFilename
+# خواندن تنظیمات از Environment Variables پنل DockHosting
+API_ID = int(os.environ["API_ID"])
+API_HASH = os.environ["API_HASH"]
+BOT_TOKEN = os.environ["BOT_TOKEN"]
+SCRIPT_URL = os.environ["SCRIPT_URL"]
+CUSTOM_DOMAIN = os.environ["CUSTOM_DOMAIN"].rstrip("/")
 
-from config import (
-    API_ID, API_HASH, BOT_TOKEN, GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET,
-    GOOGLE_REFRESH_TOKEN, DRIVE_FOLDER_ID, CHUNK_SIZE, MAX_FILE_SIZE,
-    ALLOWED_USER_IDS,
-)
+os.makedirs("/tmp/downloads", exist_ok=True)
+os.makedirs("/tmp/sessions", exist_ok=True)
 
-logging.basicConfig(
-    level=os.getenv("LOG_LEVEL", "INFO"),
-    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-)
-log = logging.getLogger("drive-uploader")
+api = FastAPI()
 
-TELEGRAM_API = "https://api.telegram.org"
-GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
-DRIVE_API = "https://www.googleapis.com/drive/v3"
-DRIVE_UPLOAD = "https://www.googleapis.com/upload/drive/v3/files"
+@api.get("/")
+def read_root():
+    return {"status": "Running"}
 
+def run_web_server():
+    port = int(os.environ.get("PORT", 8000))
+    uvicorn.run(api, host="0.0.0.0", port=port)
 
-def safe_filename(name: str) -> str:
-    name = os.path.basename(name or "telegram-file")
-    name = re.sub(r"[\x00-\x1f<>:\"/\\\\|?*]", "_", name).strip(" .")
-    return name[:180] or "telegram-file"
+loop = asyncio.new_event_loop()
+asyncio.set_event_loop(loop)
 
+app = Client("/tmp/sessions/my_bot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN, workers=8)
 
-def get_filename(message) -> str:
-    if message.file and message.file.name:
-        return safe_filename(message.file.name)
-    if message.document:
-        for attr in message.document.attributes:
-            if isinstance(attr, DocumentAttributeFilename):
-                return safe_filename(attr.file_name)
-    if message.photo:
-        return "telegram-photo.jpg"
-    return "telegram-file"
+NUM_DL_WORKERS = 3
+dl_workers = [
+    Client(f"/tmp/sessions/dl_{i}", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN, no_updates=True)
+    for i in range(NUM_DL_WORKERS)
+]
 
+def progress_bar(current, total):
+    percentage = (current * 100 / total) if total else 0
+    completed_blocks = int(percentage // 10)
+    return "🟩" * completed_blocks + "⬜" * (10 - completed_blocks) + f" {round(percentage, 1)}%"
 
-async def telegram_send(session, chat_id: int, text: str):
-    url = f"{TELEGRAM_API}/bot{BOT_TOKEN}/sendMessage"
-    async with session.post(url, json={
-        "chat_id": chat_id,
-        "text": text,
-        "disable_web_page_preview": True,
-    }) as resp:
-        body = await resp.text()
-        if resp.status >= 300:
-            log.error("Telegram sendMessage failed (%s): %s", resp.status, body[:500])
+def human_size(bytes_num):
+    for unit in ['B', 'KB', 'MB', 'GB']:
+        if bytes_num < 1024:
+            return f"{round(bytes_num, 2)} {unit}"
+        bytes_num /= 1024
+    return f"{round(bytes_num, 2)} TB"
 
+def is_video_file(mime_type, filename):
+    ext = os.path.splitext(filename)[1].lower()
+    return (mime_type and mime_type.startswith("video/")) or ext in [".mp4", ".mkv", ".webm", ".mov", ".m4v"]
 
-async def google_access_token(session) -> str:
-    data = {
-        "client_id": GOOGLE_CLIENT_ID,
-        "client_secret": GOOGLE_CLIENT_SECRET,
-        "refresh_token": GOOGLE_REFRESH_TOKEN,
-        "grant_type": "refresh_token",
-    }
-    async with session.post(GOOGLE_TOKEN_URL, data=data) as resp:
-        payload = await resp.json(content_type=None)
-        if resp.status != 200:
-            raise RuntimeError(f"Google token refresh failed: {payload}")
-        return payload["access_token"]
+def gas_request(payload):
+    return requests.post(SCRIPT_URL, json=payload, verify=False, timeout=30).json()
 
+def upload_in_chunks(upload_url, file_path, file_size):
+    chunk_size = 10 * 1024 * 1024
+    last_res = None
+    with open(file_path, "rb") as f:
+        start = 0
+        while start < file_size:
+            chunk = f.read(chunk_size)
+            end = start + len(chunk) - 1
+            headers = {
+                "Content-Length": str(len(chunk)),
+                "Content-Range": f"bytes {start}-{end}/{file_size}"
+            }
+            for _ in range(3):
+                last_res = requests.put(upload_url, data=chunk, headers=headers, verify=False, timeout=120)
+                if last_res.status_code in (200, 201, 308):
+                    break
+                time.sleep(2)
+            if last_res.status_code not in (200, 201, 308):
+                raise Exception(f"خطای آپلود گوگل: {last_res.status_code}")
+            start += len(chunk)
+    return last_res
 
-async def create_drive_upload_session(session, token: str, filename: str, mime: str) -> str:
-    metadata = {"name": filename}
-    if DRIVE_FOLDER_ID:
-        metadata["parents"] = [DRIVE_FOLDER_ID]
+async def parallel_download(file_id, dest_path, file_size, progress_callback):
+    chunk_mb = 1024 * 1024
+    total_chunks = math.ceil(file_size / chunk_mb)
+    per_worker = math.ceil(total_chunks / NUM_DL_WORKERS)
 
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Content-Type": "application/json; charset=UTF-8",
-        "X-Upload-Content-Type": mime,
-    }
-    async with session.post(
-        f"{DRIVE_UPLOAD}?uploadType=resumable&fields=id,name,webViewLink",
-        headers=headers,
-        json=metadata,
-    ) as resp:
-        body = await resp.text()
-        if resp.status not in (200, 201):
-            raise RuntimeError(f"Could not start Drive upload ({resp.status}): {body[:1000]}")
-        location = resp.headers.get("Location")
-        if not location:
-            raise RuntimeError("Google Drive did not return an upload session URL")
-        return location
+    with open(dest_path, "wb") as f:
+        f.truncate(file_size)
 
+    downloaded = 0
+    lock = asyncio.Lock()
 
-async def upload_chunk(session, upload_url: str, chunk: bytes, start: int, total: int):
-    end = start + len(chunk) - 1
-    headers = {
-        "Content-Length": str(len(chunk)),
-        "Content-Range": f"bytes {start}-{end}/{total}",
-    }
-    async with session.put(upload_url, headers=headers, data=chunk) as resp:
-        body = await resp.text()
-        if resp.status in (200, 201):
-            return json.loads(body) if body else {}
-        if resp.status == 308:
-            return None
-        raise RuntimeError(f"Drive chunk upload failed ({resp.status}): {body[:1000]}")
+    async def download_part(worker, start_chunk, count):
+        nonlocal downloaded
+        byte_pos = start_chunk * chunk_mb
+        with open(dest_path, "r+b") as wf:
+            wf.seek(byte_pos)
+            async for chunk in worker.stream_media(file_id, limit=count, offset=start_chunk):
+                wf.write(chunk)
+                async with lock:
+                    downloaded += len(chunk)
+                    await progress_callback(min(downloaded, file_size), file_size)
 
+    tasks = []
+    for i in range(NUM_DL_WORKERS):
+        start_c = i * per_worker
+        if start_c >= total_chunks:
+            break
+        count_c = min(per_worker, total_chunks - start_c)
+        tasks.append(download_part(dl_workers[i], start_c, count_c))
 
-async def make_public_link(session, token: str, file_id: str) -> str:
-    headers = {"Authorization": f"Bearer {token}", "Content-Type": "application/json"}
-    async with session.post(
-        f"{DRIVE_API}/files/{quote(file_id)}/permissions",
-        headers=headers,
-        json={"type": "anyone", "role": "reader"},
-    ) as resp:
-        body = await resp.text()
-        if resp.status not in (200, 201):
-            raise RuntimeError(f"Could not make Drive file public ({resp.status}): {body[:1000]}")
+    await asyncio.gather(*tasks)
 
-    async with session.get(
-        f"{DRIVE_API}/files/{quote(file_id)}",
-        headers={"Authorization": f"Bearer {token}"},
-        params={"fields": "id,name,webViewLink"},
-    ) as resp:
-        payload = await resp.json(content_type=None)
-        if resp.status != 200:
-            raise RuntimeError(f"Could not get Drive link: {payload}")
-        return payload.get("webViewLink") or f"https://drive.google.com/file/d/{file_id}/view"
+@app.on_message(filters.command("start"))
+async def start_command(client, message):
+    welcome = (
+        "👋 **به ربات پرسرعت انتقال و پخش آنلاین گوگل درایو خوش آمدید.**\n\n"
+        "هر فایل یا فیلمی را بفرستید؛ لینک دانلود عمومی و لینک تماشای آنلاین در اختیارتان قرار می‌گیرد."
+    )
+    keyboard = ReplyKeyboardMarkup([
+        ["📂 لیست فایل‌ها"],
+        ["ℹ️ راهنما", "👤 مشخصات سازنده"]
+    ], resize_keyboard=True)
+    await message.reply_text(welcome, reply_markup=keyboard)
 
+@app.on_message(filters.regex("ℹ️ راهنما"))
+async def help_handler(client, message):
+    await message.reply_text("🚀 **راهنما:**\n۱. فایل‌ها و فیلم‌ها را بفرستید تا مستقیم آپلود و عمومی شوند.\n۲. برای فیلم‌ها لینک سایت تماشای آنلاین هم ساخته می‌شود.")
 
-async def stream_telegram_to_drive(client, message, session, chat_id: int):
-    file_size = message.file.size if message.file else None
-    if not file_size:
-        raise RuntimeError("Could not determine file size for this message")
-    if file_size > MAX_FILE_SIZE:
-        raise RuntimeError(
-            f"File is {file_size / (1024**3):.2f} GiB; configured limit is "
-            f"{MAX_FILE_SIZE / (1024**3):.2f} GiB."
+@app.on_message(filters.regex("👤 مشخصات سازنده"))
+async def creator_handler(client, message):
+    await message.reply_text("👤 **مشخصات سازنده:**\n👑 **سازنده:** پارسا صمدی\n📬 **ارتباط:** samadyparsa9@gmail.com")
+
+@app.on_message(filters.regex("📂 لیست فایل‌ها"))
+async def list_files_handler(client, message):
+    status = await message.reply_text("🔍 **در حال خواندن لیست فایل‌ها...**")
+    try:
+        res = await asyncio.to_thread(gas_request, {"action": "listFiles"})
+        if res.get("status") == "success":
+            files = res.get("files", [])
+            if not files:
+                return await status.edit_text("📭 **هیچ فایلی یافت نشد.**")
+            buttons = [[InlineKeyboardButton(f"📄 {f['name']}", callback_data=f"manage_{f['id']}"[:64])] for f in files]
+            await status.delete()
+            await message.reply_text("📂 **لیست فایل‌های شما:**", reply_markup=InlineKeyboardMarkup(buttons))
+        else:
+            await status.edit_text("❌ خطا در دریافت لیست فایل‌ها.")
+    except Exception as e:
+        await status.edit_text(f"❌ خطای سیستم: `{str(e)}`")
+
+@app.on_message(filters.document | filters.video | filters.audio)
+async def process_file(client, message):
+    status_msg = await message.reply_text("⏳ **در حال شروع دانلود پرسرعت از تلگرام...**")
+    last_update_time = 0.0
+    file_path = None
+
+    async def progress(current, total):
+        nonlocal last_update_time
+        now = time.time()
+        if now - last_update_time < 4:
+            return
+        last_update_time = now
+        try:
+            await status_msg.edit_text(
+                f"📥 **در حال دانلود روی سرور...**\n\n"
+                f"{progress_bar(current, total)}\n📊 حجم: {human_size(current)} از {human_size(total)}"
+            )
+        except:
+            pass
+
+    try:
+        media = message.document or message.video or message.audio
+        file_size = getattr(media, "file_size", 0) or 0
+        mime_type = getattr(media, "mime_type", None) or (
+            "video/mp4" if message.video else ("audio/mpeg" if message.audio else "application/octet-stream")
         )
+        raw_name = getattr(media, "file_name", None) or (
+            f"video_{message.id}.mp4" if message.video else (f"audio_{message.id}.mp3" if message.audio else f"file_{message.id}")
+        )
+        filename = os.path.basename(raw_name)
+        file_path = os.path.join("/tmp/downloads", f"{message.id}_{filename}")
 
-    filename = get_filename(message)
-    mime = mimetypes.guess_type(filename)[0] or "application/octet-stream"
-    token = await google_access_token(session)
-    upload_url = await create_drive_upload_session(session, token, filename, mime)
-
-    await telegram_send(session, chat_id,
-        f"شروع آپلود: {filename}\nحجم: {file_size / (1024**2):.1f} MB")
-
-    buffer = bytearray()
-    sent = 0
-    result = None
-
-    # Telethon yields chunks from Telegram; only one Drive chunk is buffered in memory.
-    async for part in client.iter_download(
-        message.media,
-        request_size=512 * 1024,
-        chunk_size=512 * 1024,
-    ):
-        buffer.extend(part)
-        while len(buffer) >= CHUNK_SIZE:
-            chunk = bytes(buffer[:CHUNK_SIZE])
-            del buffer[:CHUNK_SIZE]
-            result = await upload_chunk(session, upload_url, chunk, sent, file_size)
-            sent += len(chunk)
-            if sent % (64 * 1024 * 1024) < CHUNK_SIZE:
-                log.info("Uploaded %.1f / %.1f MB", sent / 2**20, file_size / 2**20)
-
-    if buffer:
-        result = await upload_chunk(session, upload_url, bytes(buffer), sent, file_size)
-        sent += len(buffer)
-
-    if sent != file_size:
-        raise RuntimeError(f"Telegram stream ended early: received {sent} of {file_size} bytes")
-    if not result or not result.get("id"):
-        # A final Drive response should include the created file metadata.
-        raise RuntimeError("Drive upload ended without a file ID")
-
-    link = await make_public_link(session, token, result["id"])
-    await telegram_send(session, chat_id, f"آپلود کامل شد:\n{filename}\n{link}")
-
-
-async def main():
-    client = TelegramClient("telegram_drive_uploader", API_ID, API_HASH)
-    await client.start(bot_token=BOT_TOKEN)
-    log.info("Telegram MTProto bot is running")
-
-    timeout = aiohttp.ClientTimeout(total=None, connect=30, sock_read=300)
-    connector = aiohttp.TCPConnector(limit=10)
-    async with aiohttp.ClientSession(timeout=timeout, connector=connector) as http:
-        @client.on(events.NewMessage(incoming=True))
-        async def handler(event):
-            message = event.message
-            sender_id = event.sender_id
-            if ALLOWED_USER_IDS and sender_id not in ALLOWED_USER_IDS:
-                await telegram_send(http, event.chat_id, "اجازه استفاده از این ربات را ندارید.")
-                return
-
-            if not message.media or not message.file:
-                await telegram_send(http, event.chat_id, "یک فایل را برای من فوروارد یا ارسال کن.")
-                return
-
+        if file_size > 8 * 1024 * 1024:
             try:
-                await stream_telegram_to_drive(client, message, http, event.chat_id)
-            except Exception as exc:
-                log.exception("Upload failed")
-                # Avoid exposing tokens or internal request headers in chat.
-                await telegram_send(http, event.chat_id, f"آپلود ناموفق بود:\n{str(exc)[:700]}")
+                await parallel_download(media.file_id, file_path, file_size, progress)
+            except Exception:
+                if os.path.exists(file_path):
+                    os.remove(file_path)
+                file_path = await message.download(file_name=file_path, progress=progress)
+        else:
+            file_path = await message.download(file_name=file_path, progress=progress)
 
-        await client.run_until_disconnected()
+        actual_size = os.path.getsize(file_path)
 
+        await status_msg.edit_text("🛰️ **در حال دریافت مجوز آپلود از گوگل...**")
+        init_res = await asyncio.to_thread(gas_request, {
+            "action": "createUploadUrl",
+            "fileName": filename,
+            "mimeType": mime_type
+        })
+
+        if init_res.get("status") != "success":
+            raise Exception("خطای مجوز گوگل اسکریپت")
+        upload_url = init_res["uploadUrl"]
+
+        await status_msg.edit_text(f"🚀 **در حال آپلود به گوگل درایو...**\n📐 حجم: {human_size(actual_size)}")
+        upload_res = await asyncio.to_thread(upload_in_chunks, upload_url, file_path, actual_size)
+
+        if upload_res.status_code in [200, 201]:
+            drive_id = None
+            try:
+                drive_id = upload_res.json().get("id")
+            except:
+                match = re.search(r'"id"\s*:\s*"([^"]+)"', upload_res.text)
+                if match:
+                    drive_id = match.group(1).strip()
+
+            if not drive_id:
+                return await status_msg.edit_text("❌ خطا: شناسه فایل صادر نشد.")
+
+            await asyncio.to_thread(gas_request, {"action": "makePublic", "fileId": drive_id})
+
+            drive_link = f"https://drive.google.com/uc?export=download&id={drive_id}"
+            cf_dl_link = f"{CUSTOM_DOMAIN}/dl/{drive_id}"
+            watch_link = f"{CUSTOM_DOMAIN}/watch/{drive_id}"
+
+            kb = []
+            if is_video_file(mime_type, filename):
+                kb.append([InlineKeyboardButton("🎬 تماشای آنلاین فیلم", url=watch_link)])
+            kb.append([InlineKeyboardButton("⚡ دانلود پرسرعت (کلودفلر)", url=cf_dl_link)])
+            kb.append([InlineKeyboardButton("📥 لینک گوگل درایو (عمومی)", url=drive_link)])
+            kb.append([InlineKeyboardButton("❌ حذف فوری فایل", callback_data=f"del_{drive_id}")])
+
+            await status_msg.delete()
+            text = (
+                f"✅ **فایل با موفقیت آپلود و عمومی شد!**\n\n"
+                f"📦 نام: `{filename}`\n"
+                f"📐 حجم: `{human_size(actual_size)}`\n\n"
+                f"🔗 **لینک گوگل درایو (عمومی):**\n`{drive_link}`\n\n"
+                f"⚡ **لینک پرسرعت:**\n`{cf_dl_link}`"
+            )
+            if is_video_file(mime_type, filename):
+                text += f"\n\n🎬 **تماشای آنلاین:**\n`{watch_link}`"
+
+            await message.reply_text(text, reply_markup=InlineKeyboardMarkup(kb))
+        else:
+            await status_msg.edit_text("❌ گوگل فایل را ریجکت کرد.")
+    except Exception as e:
+        await status_msg.edit_text(f"❌ خطای سیستم: `{str(e)}`")
+    finally:
+        if file_path and os.path.exists(file_path):
+            os.remove(file_path)
+
+@app.on_callback_query(filters.regex(r"^(manage_|back_list)"))
+async def handle_file_management(client, callback_query):
+    data = callback_query.data
+    if data == "back_list":
+        await callback_query.answer()
+        try:
+            res = await asyncio.to_thread(gas_request, {"action": "listFiles"})
+            buttons = [[InlineKeyboardButton(f"📄 {f['name']}", callback_data=f"manage_{f['id']}"[:64])] for f in res.get("files", [])]
+            await callback_query.message.edit_text("📂 **لیست فایل‌های شما:**", reply_markup=InlineKeyboardMarkup(buttons))
+        except:
+            pass
+        return
+
+    drive_id = data.replace("manage_", "", 1)
+    await callback_query.answer()
+    buttons = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🎬 تماشای آنلاین (مخصوص فیلم)", url=f"{CUSTOM_DOMAIN}/watch/{drive_id}")],
+        [InlineKeyboardButton("⚡ دانلود پرسرعت (کلودفلر)", url=f"{CUSTOM_DOMAIN}/dl/{drive_id}")],
+        [InlineKeyboardButton("📥 لینک گوگل درایو (عمومی)", url=f"https://drive.google.com/uc?export=download&id={drive_id}")],
+        [InlineKeyboardButton("❌ حذف کامل این فایل", callback_data=f"del_{drive_id}")],
+        [InlineKeyboardButton("🔙 بازگشت به لیست فایل‌ها", callback_data="back_list")]
+    ])
+    await callback_query.message.edit_text(f"🛠️ **مدیریت فایل**\n\n🆔 شناسه: `{drive_id}`", reply_markup=buttons)
+
+@app.on_callback_query(filters.regex(r"^del_"))
+async def handle_delete_file(client, callback_query):
+    drive_id = callback_query.data.replace("del_", "", 1)
+    await callback_query.answer("⏳ در حال نابودی فایل...")
+    try:
+        res = await asyncio.to_thread(gas_request, {"action": "deleteFile", "fileId": drive_id})
+        if res.get("status") == "success":
+            buttons = [[InlineKeyboardButton("🔙 بازگشت به لیست فایل‌ها", callback_data="back_list")]]
+            await callback_query.message.edit_text("🗑️ **این فایل کاملاً از گوگل درایو حذف شد.**", reply_markup=InlineKeyboardMarkup(buttons))
+        else:
+            await callback_query.message.reply_text(f"❌ خطا در حذف: {res.get('message')}")
+    except Exception as e:
+        await callback_query.message.reply_text(f"❌ خطای سیستم: `{str(e)}`")
+
+async def start_bot():
+    await app.start()
+    for w in dl_workers:
+        await asyncio.sleep(0.5)
+        await w.start()
+    print("✅ ربات و کارگرهای دانلود موازی با موفقیت روشن شدند!")
+    await idle()
+    for w in dl_workers:
+        await w.stop()
+    await app.stop()
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    threading.Thread(target=run_web_server, daemon=True).start()
+    loop.run_until_complete(start_bot())
