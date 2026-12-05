@@ -2,6 +2,8 @@ import os
 import re
 import gc
 import time
+import hmac
+import hashlib
 import asyncio
 import threading
 import requests
@@ -12,7 +14,10 @@ from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyb
 import urllib3
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
-# خواندن تنظیمات از Environment Variables پنل DockHosting
+# تنظیمات ثابت و محیطی
+ADMIN_ID = 7042880676  # فقط شما دسترسی استفاده از ربات را دارید
+LINK_SECRET = "ParsaLinkSecret2026"  # کلید امضای لینک‌های زمان‌دار و رمزدار (با کلودفلر یکی است)
+
 API_ID = int(os.environ["API_ID"])
 API_HASH = os.environ["API_HASH"]
 BOT_TOKEN = os.environ["BOT_TOKEN"]
@@ -34,12 +39,30 @@ def run_web_server():
 loop = asyncio.new_event_loop()
 asyncio.set_event_loop(loop)
 
-# فقط یک کلاینت سبک برای مصرف رم حداقلی روی پلن 256MB
 app = Client("sessions/my_bot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN, workers=4)
 
-# قفل صف: هم‌زمان فقط یک فایل سنگین پردازش شود تا رم پر نشود
 transfer_semaphore = asyncio.Semaphore(1)
-CHUNK_SIZE = 4 * 1024 * 1024  # 4 مگابایت (ضریب دقیق 256KB مورد نیاز گوگل درایو)
+CHUNK_SIZE = 4 * 1024 * 1024  # 4 مگابایت
+
+# وضعیت موقت برای تغییر نام فایل و گذاشتن رمز روی لینک
+pending_files = {}
+user_state = {}
+
+KNOWN_EXTS = {
+    ".mp4", ".mkv", ".webm", ".mov", ".m4v", ".avi",
+    ".mp3", ".ogg", ".wav", ".flac", ".m4a",
+    ".zip", ".rar", ".7z", ".pdf", ".apk", ".exe", ".txt", ".srt", ".jpg", ".png"
+}
+MENU_TEXTS = {"📂 لیست فایل‌ها", "📊 وضعیت حافظه", "ℹ️ راهنما", "👤 مشخصات سازنده"}
+
+def is_admin(user):
+    return user is not None and user.id == ADMIN_ID
+
+def make_hmac(msg: str) -> str:
+    return hmac.new(LINK_SECRET.encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).hexdigest()[:16]
+
+def make_pw_hash(drive_id: str, password: str) -> str:
+    return hashlib.sha256(f"{drive_id}:{password}:{LINK_SECRET}".encode("utf-8")).hexdigest()[:16]
 
 def progress_bar(current, total):
     percentage = (current * 100 / total) if total else 0
@@ -47,6 +70,7 @@ def progress_bar(current, total):
     return "🟩" * completed_blocks + "⬜" * (10 - completed_blocks) + f" {round(percentage, 1)}%"
 
 def human_size(bytes_num):
+    bytes_num = float(bytes_num or 0)
     for unit in ['B', 'KB', 'MB', 'GB']:
         if bytes_num < 1024:
             return f"{round(bytes_num, 2)} {unit}"
@@ -56,6 +80,15 @@ def human_size(bytes_num):
 def is_video_file(mime_type, filename):
     ext = os.path.splitext(filename)[1].lower()
     return (mime_type and mime_type.startswith("video/")) or ext in [".mp4", ".mkv", ".webm", ".mov", ".m4v"]
+
+def sanitize_filename(name: str, orig_ext: str) -> str:
+    cleaned = re.sub(r'[\\/:*?"<>|]+', '_', name).strip()
+    if not cleaned:
+        cleaned = f"file_{int(time.time())}"
+    _, new_ext = os.path.splitext(cleaned)
+    if orig_ext and new_ext.lower() not in KNOWN_EXTS:
+        cleaned += orig_ext
+    return cleaned
 
 def gas_request(payload):
     return requests.post(SCRIPT_URL, json=payload, verify=False, timeout=30).json()
@@ -78,7 +111,7 @@ def put_chunk_with_retry(session, upload_url, part, start, end, total_size):
     raise Exception(f"خطای آپلود تکه به گوگل: {code}")
 
 async def stream_telegram_to_drive(file_id, file_size, upload_url, status_msg):
-    queue = asyncio.Queue(maxsize=2)  # حداکثر 8 مگابایت بافر در رم
+    queue = asyncio.Queue(maxsize=2)
     uploaded_bytes = 0
     last_ui_time = 0.0
     final_res = None
@@ -156,74 +189,24 @@ async def stream_telegram_to_drive(file_id, file_size, upload_url, status_msg):
 
     return final_res
 
-@app.on_message(filters.command("start"))
-async def start_command(client, message):
-    welcome = (
-        "👋 **به ربات انتقال مستقیم و پرسرعت گوگل درایو خوش آمدید.**\n\n"
-        "فایل‌ها و فیلم‌های خود را تا **۲ گیگابایت** بفرستید تا بدون اشغال فضا، مستقیم آپلود و عمومی شوند."
-    )
-    keyboard = ReplyKeyboardMarkup([
-        ["📂 لیست فایل‌ها"],
-        ["ℹ️ راهنما", "👤 مشخصات سازنده"]
-    ], resize_keyboard=True)
-    await message.reply_text(welcome, reply_markup=keyboard)
-
-@app.on_message(filters.regex("ℹ️ راهنما"))
-async def help_handler(client, message):
-    await message.reply_text(
-        "🚀 **راهنما:**\n"
-        "۱. هر فایل یا فیلمی (تا ۲ گیگابایت) بفرستید، مستقیم استریم و در گوگل درایو عمومی می‌شود.\n"
-        "۲. اگر چند فایل هم‌زمان بفرستید، به نوبت در صف قرار می‌گیرند.\n"
-        "۳. برای فیلم‌ها دکمه سایت تماشای آنلاین هم ساخته می‌شود."
-    )
-
-@app.on_message(filters.regex("👤 مشخصات سازنده"))
-async def creator_handler(client, message):
-    await message.reply_text("👤 **مشخصات سازنده:**\n👑 **سازنده:** پارسا صمدی\n📬 **ارتباط:** parsa@qrypty.com")
-
-@app.on_message(filters.regex("📂 لیست فایل‌ها"))
-async def list_files_handler(client, message):
-    status = await message.reply_text("🔍 **در حال خواندن لیست فایل‌ها...**")
-    try:
-        res = await asyncio.to_thread(gas_request, {"action": "listFiles"})
-        if res.get("status") == "success":
-            files = res.get("files", [])
-            if not files:
-                return await status.edit_text("📭 **هیچ فایلی یافت نشد.**")
-            buttons = [[InlineKeyboardButton(f"📄 {f['name']}", callback_data=f"manage_{f['id']}"[:64])] for f in files]
-            await status.delete()
-            await message.reply_text("📂 **لیست فایل‌های شما:**", reply_markup=InlineKeyboardMarkup(buttons))
-        else:
-            await status.edit_text(f"❌ خطا: {res.get('message', 'نامشخص')}")
-    except Exception as e:
-        await status.edit_text(f"❌ خطای سیستم: `{str(e)}`")
-
-@app.on_message(filters.document | filters.video | filters.audio)
-async def process_file(client, message):
-    media = message.document or message.video or message.audio
-    file_size = getattr(media, "file_size", 0) or 0
-    if file_size <= 0:
-        return await message.reply_text("❌ حجم فایل نامعتبر یا خالی است.")
-
-    mime_type = getattr(media, "mime_type", None) or (
-        "video/mp4" if message.video else ("audio/mpeg" if message.audio else "application/octet-stream")
-    )
-    raw_name = getattr(media, "file_name", None) or (
-        f"video_{message.id}.mp4" if message.video else (f"audio_{message.id}.mp3" if message.audio else f"file_{message.id}")
-    )
-    filename = os.path.basename(raw_name)
+async def run_upload_job(item, final_filename, status_msg):
+    file_id = item["file_id"]
+    file_size = item["file_size"]
+    mime_type = item["mime_type"]
+    chat_id = item["chat_id"]
 
     if transfer_semaphore.locked():
-        status_msg = await message.reply_text(f"⏳ **فایل `{filename}` در صف انتظار قرار گرفت...**\nبلافاصله بعد از فایل قبلی شروع می‌شود.")
-    else:
-        status_msg = await message.reply_text("🛰️ **در حال آماده‌سازی انتقال مستقیم...**")
+        try:
+            await status_msg.edit_text(f"⏳ **فایل `{final_filename}` در صف انتظار قرار گرفت...**")
+        except:
+            pass
 
     async with transfer_semaphore:
         try:
-            await status_msg.edit_text("🛰️ **در حال دریافت مجوز آپلود از گوگل...**")
+            await status_msg.edit_text(f"🛰️ **در حال دریافت مجوز آپلود برای `{final_filename}`...**")
             init_res = await asyncio.to_thread(gas_request, {
                 "action": "createUploadUrl",
-                "fileName": filename,
+                "fileName": final_filename,
                 "mimeType": mime_type
             })
 
@@ -233,7 +216,7 @@ async def process_file(client, message):
             upload_url = init_res["uploadUrl"]
             await status_msg.edit_text(f"🚀 **شروع انتقال مستقیم ({human_size(file_size)})...**")
 
-            upload_res = await stream_telegram_to_drive(media.file_id, file_size, upload_url, status_msg)
+            upload_res = await stream_telegram_to_drive(file_id, file_size, upload_url, status_msg)
 
             if upload_res and upload_res.status_code in [200, 201]:
                 drive_id = None
@@ -254,24 +237,28 @@ async def process_file(client, message):
                 watch_link = f"{CUSTOM_DOMAIN}/watch/{drive_id}"
 
                 kb = []
-                if is_video_file(mime_type, filename):
+                if is_video_file(mime_type, final_filename):
                     kb.append([InlineKeyboardButton("🎬 تماشای آنلاین فیلم", url=watch_link)])
                 kb.append([InlineKeyboardButton("⚡ دانلود پرسرعت (کلودفلر)", url=cf_dl_link)])
                 kb.append([InlineKeyboardButton("📥 لینک گوگل درایو (عمومی)", url=drive_link)])
-                kb.append([InlineKeyboardButton("❌ حذف فوری فایل", callback_data=f"del_{drive_id}")])
+                kb.append([
+                    InlineKeyboardButton("⏳ لینک زمان‌دار (۲۴ ساعته)", callback_data=f"exp24_{drive_id}"[:64]),
+                    InlineKeyboardButton("🔐 لینک رمزدار", callback_data=f"lock_{drive_id}"[:64])
+                ])
+                kb.append([InlineKeyboardButton("❌ حذف فوری فایل", callback_data=f"del_{drive_id}"[:64])])
 
                 await status_msg.delete()
                 text = (
                     f"✅ **فایل با موفقیت آپلود و عمومی شد!**\n\n"
-                    f"📦 نام: `{filename}`\n"
+                    f"📦 نام: `{final_filename}`\n"
                     f"📐 حجم: `{human_size(file_size)}`\n\n"
-                    f"🔗 **لینک گوگل درایو (عمومی):**\n`{drive_link}`\n\n"
+                    f"🔗 **لینک گوگل درایو:**\n`{drive_link}`\n\n"
                     f"⚡ **لینک پرسرعت:**\n`{cf_dl_link}`"
                 )
-                if is_video_file(mime_type, filename):
+                if is_video_file(mime_type, final_filename):
                     text += f"\n\n🎬 **تماشای آنلاین:**\n`{watch_link}`"
 
-                await message.reply_text(text, reply_markup=InlineKeyboardMarkup(kb))
+                await app.send_message(chat_id, text, reply_markup=InlineKeyboardMarkup(kb))
             else:
                 await status_msg.edit_text("❌ گوگل فایل را تایید نکرد.")
         except Exception as e:
@@ -279,15 +266,235 @@ async def process_file(client, message):
         finally:
             gc.collect()
 
+@app.on_message(filters.command("start"))
+async def start_command(client, message):
+    if not is_admin(message.from_user):
+        return await message.reply_text("⛔ این ربات اختصاصی است و شما اجازه دسترسی ندارید.")
+    user_state.pop(ADMIN_ID, None)
+    welcome = (
+        "👋 **به ربات اختصاصی پارسا خوش آمدید!**\n\n"
+        "هر فایل یا فیلمی (تا **۲ گیگابایت**) را بفرستید؛ اول نام دلخواه را از شما می‌پرسیم و بعد مستقیم به گوگل درایو منتقل می‌کنیم."
+    )
+    keyboard = ReplyKeyboardMarkup([
+        ["📂 لیست فایل‌ها", "📊 وضعیت حافظه"],
+        ["ℹ️ راهنما", "👤 مشخصات سازنده"]
+    ], resize_keyboard=True)
+    await message.reply_text(welcome, reply_markup=keyboard)
+
+@app.on_message(filters.regex("^ℹ️ راهنما$"))
+async def help_handler(client, message):
+    if not is_admin(message.from_user): return
+    await message.reply_text(
+        "🚀 **راهنما:**\n"
+        "۱. فایل را بفرستید و نام دلخواه را وارد کنید (یا ادامه با همان نام را بزنید).\n"
+        "۲. زیر لینک نهایی می‌توانید لینک **زمان‌دار ۲۴ ساعته** یا **رمزدار** بسازید.\n"
+        "۳. در بخش «📂 لیست فایل‌ها» فایل‌ها از بیشترین حجم مرتب شده‌اند."
+    )
+
+@app.on_message(filters.regex("^👤 مشخصات سازنده$"))
+async def creator_handler(client, message):
+    if not is_admin(message.from_user): return
+    await message.reply_text("👤 **مشخصات سازنده:**\n👑 **سازنده:** پارسا صمدی\n📬 **ارتباط:** samadyparsa9@gmail.com")
+
+@app.on_message(filters.regex("^📊 وضعیت حافظه$"))
+async def quota_handler(client, message):
+    if not is_admin(message.from_user): return
+    status = await message.reply_text("📊 **در حال بررسی فضای گوگل درایو...**")
+    try:
+        res = await asyncio.to_thread(gas_request, {"action": "getQuota"})
+        if res.get("status") != "success":
+            return await status.edit_text(f"❌ خطا: {res.get('message')}")
+        q = res["quota"]
+        limit_b = int(q.get("limit", 0))
+        usage_b = int(q.get("usage", 0))
+        drive_b = int(q.get("usageInDrive", 0))
+        trash_b = int(q.get("usageInDriveTrash", 0))
+        free_b = max(0, limit_b - usage_b) if limit_b else 0
+
+        text = (
+            f"📊 **وضعیت حافظه گوگل درایو**\n\n"
+            f"{progress_bar(usage_b, limit_b) if limit_b else ''}\n\n"
+            f"💾 کل فضا: `{human_size(limit_b) if limit_b else 'نامحدود'}`\n"
+            f"📦 مصرف کل: `{human_size(usage_b)}`\n"
+            f"📁 فایل‌های درایو: `{human_size(drive_b)}`\n"
+            f"🗑️ سطل زباله: `{human_size(trash_b)}`\n"
+            f"🟢 فضای خالی: `{human_size(free_b)}`"
+        )
+        await status.edit_text(text)
+    except Exception as e:
+        await status.edit_text(f"❌ خطا: `{str(e)}`")
+
+@app.on_message(filters.regex("^📂 لیست فایل‌ها$"))
+async def list_files_handler(client, message):
+    if not is_admin(message.from_user): return
+    status = await message.reply_text("🔍 **در حال خواندن لیست فایل‌ها (مرتب بر اساس حجم)...**")
+    try:
+        res = await asyncio.to_thread(gas_request, {"action": "listFiles"})
+        if res.get("status") == "success":
+            files = res.get("files", [])
+            if not files:
+                return await status.edit_text("📭 **هیچ فایلی یافت نشد.**")
+            buttons = []
+            for f in files:
+                size_txt = human_size(f.get("size", 0))
+                short_name = f['name'][:28] + ("..." if len(f['name']) > 28 else "")
+                buttons.append([InlineKeyboardButton(f"📄 {short_name} ({size_txt})", callback_data=f"manage_{f['id']}"[:64])])
+            await status.delete()
+            await message.reply_text("📂 **فایل‌های شما (از حجیم‌ترین به سبک‌ترین):**", reply_markup=InlineKeyboardMarkup(buttons))
+        else:
+            await status.edit_text(f"❌ خطا: {res.get('message', 'نامشخص')}")
+    except Exception as e:
+        await status.edit_text(f"❌ خطای سیستم: `{str(e)}`")
+
+# مرحله اول دریافت فایل: پرسیدن اسم دلخواه
+@app.on_message(filters.document | filters.video | filters.audio)
+async def ask_filename_handler(client, message):
+    if not is_admin(message.from_user):
+        return await message.reply_text("⛔ این ربات اختصاصی است و شما اجازه دسترسی ندارید.")
+
+    media = message.document or message.video or message.audio
+    file_size = getattr(media, "file_size", 0) or 0
+    if file_size <= 0:
+        return await message.reply_text("❌ حجم فایل نامعتبر یا خالی است.")
+
+    mime_type = getattr(media, "mime_type", None) or (
+        "video/mp4" if message.video else ("audio/mpeg" if message.audio else "application/octet-stream")
+    )
+    raw_name = getattr(media, "file_name", None) or (
+        f"video_{message.id}.mp4" if message.video else (f"audio_{message.id}.mp3" if message.audio else f"file_{message.id}")
+    )
+    orig_name = os.path.basename(raw_name)
+    _, orig_ext = os.path.splitext(orig_name)
+
+    pid = str(message.id)
+    if len(pending_files) > 20:
+        pending_files.clear()
+
+    pending_files[pid] = {
+        "file_id": media.file_id,
+        "file_size": file_size,
+        "mime_type": mime_type,
+        "orig_name": orig_name,
+        "orig_ext": orig_ext,
+        "chat_id": message.chat.id
+    }
+    user_state[ADMIN_ID] = {"mode": "rename", "pid": pid}
+
+    kb = InlineKeyboardMarkup([
+        [InlineKeyboardButton("✅ ادامه با همین نام", callback_data=f"go_{pid}")],
+        [InlineKeyboardButton("❌ لغو", callback_data=f"cancel_{pid}")]
+    ])
+    await message.reply_text(
+        f"📝 **انتخاب نام فایل**\n\n"
+        f"📦 نام فعلی: `{orig_name}`\n"
+        f"📐 حجم: `{human_size(file_size)}`\n\n"
+        f"نام جدید را همینجا تایپ و ارسال کنید *(نیازی به نوشتن پسوند نیست)*، یا روی دکمه ادامه بزنید:",
+        reply_markup=kb
+    )
+
+# دریافت متن برای تغییر نام فایل یا وارد کردن رمز لینک
+@app.on_message(filters.text & ~filters.command("start"))
+async def text_state_handler(client, message):
+    if not is_admin(message.from_user): return
+    txt = message.text.strip()
+    if txt in MENU_TEXTS: return
+
+    state = user_state.get(ADMIN_ID)
+    if not state:
+        return await message.reply_text("فایل یا فیلمی بفرستید تا عملیات را شروع کنم.")
+
+    if state["mode"] == "rename":
+        pid = state["pid"]
+        item = pending_files.pop(pid, None)
+        user_state.pop(ADMIN_ID, None)
+        if not item:
+            return await message.reply_text("❌ این فایل منقضی شده، دوباره بفرستید.")
+        final_name = sanitize_filename(txt, item["orig_ext"])
+        status_msg = await message.reply_text(f"🛰️ **نام `{final_name}` ثبت شد! در حال شروع...**")
+        asyncio.create_task(run_upload_job(item, final_name, status_msg))
+
+    elif state["mode"] == "lock_pw":
+        drive_id = state["drive_id"]
+        user_state.pop(ADMIN_ID, None)
+        phash = make_pw_hash(drive_id, txt)
+        sig = make_hmac(f"{drive_id}:pw:{phash}")
+
+        dl_locked = f"{CUSTOM_DOMAIN}/dl/{drive_id}?pw={phash}&sig={sig}"
+        watch_locked = f"{CUSTOM_DOMAIN}/watch/{drive_id}?pw={phash}&sig={sig}"
+
+        await message.reply_text(
+            f"🔐 **لینک رمزدار با موفقیت ساخته شد!**\n\n"
+            f"🔑 رمز عبور: `{txt}`\n\n"
+            f"⚡ **لینک دانلود رمزدار:**\n`{dl_locked}`\n\n"
+            f"🎬 **لینک تماشای آنلاین رمزدار (مخصوص فیلم):**\n`{watch_locked}`"
+        )
+
+@app.on_callback_query(filters.regex(r"^(go_|cancel_)"))
+async def handle_pending_buttons(client, callback_query):
+    if not is_admin(callback_query.from_user):
+        return await callback_query.answer("⛔ دسترسی ندارید", show_alert=True)
+
+    data = callback_query.data
+    if data.startswith("cancel_"):
+        pid = data.replace("cancel_", "", 1)
+        pending_files.pop(pid, None)
+        if user_state.get(ADMIN_ID, {}).get("pid") == pid:
+            user_state.pop(ADMIN_ID, None)
+        await callback_query.answer("لغو شد")
+        return await callback_query.message.edit_text("❌ عملیات آپلود این فایل لغو شد.")
+
+    pid = data.replace("go_", "", 1)
+    item = pending_files.pop(pid, None)
+    if user_state.get(ADMIN_ID, {}).get("pid") == pid:
+        user_state.pop(ADMIN_ID, None)
+    if not item:
+        return await callback_query.answer("این درخواست منقضی شده است.", show_alert=True)
+
+    await callback_query.answer("شروع انتقال...")
+    asyncio.create_task(run_upload_job(item, item["orig_name"], callback_query.message))
+
+@app.on_callback_query(filters.regex(r"^(exp24_|lock_)"))
+async def handle_special_links(client, callback_query):
+    if not is_admin(callback_query.from_user):
+        return await callback_query.answer("⛔ دسترسی ندارید", show_alert=True)
+
+    data = callback_query.data
+    if data.startswith("exp24_"):
+        drive_id = data.replace("exp24_", "", 1)
+        exp = int(time.time()) + 86400  # 24 ساعت
+        sig = make_hmac(f"{drive_id}:{exp}")
+        dl_exp = f"{CUSTOM_DOMAIN}/dl/{drive_id}?exp={exp}&sig={sig}"
+        watch_exp = f"{CUSTOM_DOMAIN}/watch/{drive_id}?exp={exp}&sig={sig}"
+
+        await callback_query.answer("لینک ۲۴ ساعته ساخته شد!")
+        await callback_query.message.reply_text(
+            f"⏳ **لینک زمان‌دار (معتبر برای ۲۴ ساعت):**\n\n"
+            f"⚡ **دانلود پرسرعت:**\n`{dl_exp}`\n\n"
+            f"🎬 **تماشای آنلاین (مخصوص فیلم):**\n`{watch_exp}`"
+        )
+
+    elif data.startswith("lock_"):
+        drive_id = data.replace("lock_", "", 1)
+        user_state[ADMIN_ID] = {"mode": "lock_pw", "drive_id": drive_id}
+        await callback_query.answer()
+        await callback_query.message.reply_text("🔑 **لطفاً رمز عبور دلخواه برای این فایل را ارسال کنید:**")
+
 @app.on_callback_query(filters.regex(r"^(manage_|back_list)"))
 async def handle_file_management(client, callback_query):
+    if not is_admin(callback_query.from_user):
+        return await callback_query.answer("⛔ دسترسی ندارید", show_alert=True)
+
     data = callback_query.data
     if data == "back_list":
         await callback_query.answer()
         try:
             res = await asyncio.to_thread(gas_request, {"action": "listFiles"})
-            buttons = [[InlineKeyboardButton(f"📄 {f['name']}", callback_data=f"manage_{f['id']}"[:64])] for f in res.get("files", [])]
-            await callback_query.message.edit_text("📂 **لیست فایل‌های شما:**", reply_markup=InlineKeyboardMarkup(buttons))
+            buttons = []
+            for f in res.get("files", []):
+                size_txt = human_size(f.get("size", 0))
+                short_name = f['name'][:28] + ("..." if len(f['name']) > 28 else "")
+                buttons.append([InlineKeyboardButton(f"📄 {short_name} ({size_txt})", callback_data=f"manage_{f['id']}"[:64])])
+            await callback_query.message.edit_text("📂 **فایل‌های شما (از حجیم‌ترین به سبک‌ترین):**", reply_markup=InlineKeyboardMarkup(buttons))
         except:
             pass
         return
@@ -298,13 +505,20 @@ async def handle_file_management(client, callback_query):
         [InlineKeyboardButton("🎬 تماشای آنلاین (مخصوص فیلم)", url=f"{CUSTOM_DOMAIN}/watch/{drive_id}")],
         [InlineKeyboardButton("⚡ دانلود پرسرعت (کلودفلر)", url=f"{CUSTOM_DOMAIN}/dl/{drive_id}")],
         [InlineKeyboardButton("📥 لینک گوگل درایو (عمومی)", url=f"https://drive.google.com/uc?export=download&id={drive_id}")],
-        [InlineKeyboardButton("❌ حذف کامل این فایل", callback_data=f"del_{drive_id}")],
+        [
+            InlineKeyboardButton("⏳ لینک زمان‌دار (۲۴ ساعته)", callback_data=f"exp24_{drive_id}"[:64]),
+            InlineKeyboardButton("🔐 لینک رمزدار", callback_data=f"lock_{drive_id}"[:64])
+        ],
+        [InlineKeyboardButton("❌ حذف کامل این فایل", callback_data=f"del_{drive_id}"[:64])],
         [InlineKeyboardButton("🔙 بازگشت به لیست فایل‌ها", callback_data="back_list")]
     ])
     await callback_query.message.edit_text(f"🛠️ **مدیریت فایل**\n\n🆔 شناسه: `{drive_id}`", reply_markup=buttons)
 
 @app.on_callback_query(filters.regex(r"^del_"))
 async def handle_delete_file(client, callback_query):
+    if not is_admin(callback_query.from_user):
+        return await callback_query.answer("⛔ دسترسی ندارید", show_alert=True)
+
     drive_id = callback_query.data.replace("del_", "", 1)
     await callback_query.answer("⏳ در حال حذف فایل...")
     try:
