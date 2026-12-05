@@ -1,13 +1,13 @@
 import os
 import re
-import math
+import gc
 import time
 import asyncio
 import threading
 import requests
 import uvicorn
 from fastapi import FastAPI
-from pyrogram import Client, filters, idle
+from pyrogram import Client, filters
 from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, ReplyKeyboardMarkup
 import urllib3
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -19,8 +19,7 @@ BOT_TOKEN = os.environ["BOT_TOKEN"]
 SCRIPT_URL = os.environ["SCRIPT_URL"]
 CUSTOM_DOMAIN = os.environ["CUSTOM_DOMAIN"].rstrip("/")
 
-os.makedirs("/tmp/downloads", exist_ok=True)
-os.makedirs("/tmp/sessions", exist_ok=True)
+os.makedirs("sessions", exist_ok=True)
 
 api = FastAPI()
 
@@ -35,13 +34,12 @@ def run_web_server():
 loop = asyncio.new_event_loop()
 asyncio.set_event_loop(loop)
 
-app = Client("/tmp/sessions/my_bot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN, workers=8)
+# فقط یک کلاینت سبک برای مصرف رم حداقلی روی پلن 256MB
+app = Client("sessions/my_bot", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN, workers=4)
 
-NUM_DL_WORKERS = 3
-dl_workers = [
-    Client(f"/tmp/sessions/dl_{i}", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN, no_updates=True)
-    for i in range(NUM_DL_WORKERS)
-]
+# قفل صف: هم‌زمان فقط یک فایل سنگین پردازش شود تا رم پر نشود
+transfer_semaphore = asyncio.Semaphore(1)
+CHUNK_SIZE = 4 * 1024 * 1024  # 4 مگابایت (ضریب دقیق 256KB مورد نیاز گوگل درایو)
 
 def progress_bar(current, total):
     percentage = (current * 100 / total) if total else 0
@@ -62,65 +60,107 @@ def is_video_file(mime_type, filename):
 def gas_request(payload):
     return requests.post(SCRIPT_URL, json=payload, verify=False, timeout=30).json()
 
-def upload_in_chunks(upload_url, file_path, file_size):
-    chunk_size = 10 * 1024 * 1024
+def put_chunk_with_retry(session, upload_url, part, start, end, total_size):
+    headers = {
+        "Content-Length": str(len(part)),
+        "Content-Range": f"bytes {start}-{end}/{total_size}"
+    }
     last_res = None
-    with open(file_path, "rb") as f:
-        start = 0
-        while start < file_size:
-            chunk = f.read(chunk_size)
-            end = start + len(chunk) - 1
-            headers = {
-                "Content-Length": str(len(chunk)),
-                "Content-Range": f"bytes {start}-{end}/{file_size}"
-            }
-            for _ in range(3):
-                last_res = requests.put(upload_url, data=chunk, headers=headers, verify=False, timeout=120)
-                if last_res.status_code in (200, 201, 308):
+    for attempt in range(5):
+        try:
+            last_res = session.put(upload_url, data=part, headers=headers, verify=False, timeout=120)
+            if last_res.status_code in (200, 201, 308):
+                return last_res
+        except requests.RequestException:
+            pass
+        time.sleep(2 * (attempt + 1))
+    code = last_res.status_code if last_res is not None else "NetworkError"
+    raise Exception(f"خطای آپلود تکه به گوگل: {code}")
+
+async def stream_telegram_to_drive(file_id, file_size, upload_url, status_msg):
+    queue = asyncio.Queue(maxsize=2)  # حداکثر 8 مگابایت بافر در رم
+    uploaded_bytes = 0
+    last_ui_time = 0.0
+    final_res = None
+
+    async def tg_downloader():
+        buf = bytearray()
+        sent_offset = 0
+        try:
+            async for tg_chunk in app.stream_media(file_id):
+                buf.extend(tg_chunk)
+                while len(buf) >= CHUNK_SIZE:
+                    part = bytes(buf[:CHUNK_SIZE])
+                    del buf[:CHUNK_SIZE]
+                    start = sent_offset
+                    end = start + len(part) - 1
+                    sent_offset += len(part)
+                    await queue.put((part, start, end))
+
+            if len(buf) > 0:
+                part = bytes(buf)
+                buf.clear()
+                start = sent_offset
+                end = start + len(part) - 1
+                sent_offset += len(part)
+                await queue.put((part, start, end))
+
+            if sent_offset != file_size:
+                raise Exception(f"انتقال ناقص از تلگرام ({human_size(sent_offset)} از {human_size(file_size)})")
+        finally:
+            await queue.put(None)
+
+    async def drive_uploader():
+        nonlocal uploaded_bytes, last_ui_time, final_res
+        with requests.Session() as sess:
+            while True:
+                item = await queue.get()
+                if item is None:
                     break
-                time.sleep(2)
-            if last_res.status_code not in (200, 201, 308):
-                raise Exception(f"خطای آپلود گوگل: {last_res.status_code}")
-            start += len(chunk)
-    return last_res
+                part, start, end = item
+                res = await asyncio.to_thread(put_chunk_with_retry, sess, upload_url, part, start, end, file_size)
+                uploaded_bytes += len(part)
+                del part
 
-async def parallel_download(file_id, dest_path, file_size, progress_callback):
-    chunk_mb = 1024 * 1024
-    total_chunks = math.ceil(file_size / chunk_mb)
-    per_worker = math.ceil(total_chunks / NUM_DL_WORKERS)
+                if res.status_code in (200, 201):
+                    final_res = res
 
-    with open(dest_path, "wb") as f:
-        f.truncate(file_size)
+                now = time.time()
+                if now - last_ui_time >= 7 or uploaded_bytes == file_size:
+                    last_ui_time = now
+                    try:
+                        await status_msg.edit_text(
+                            f"🚀 **در حال انتقال مستقیم به گوگل درایو...**\n\n"
+                            f"{progress_bar(uploaded_bytes, file_size)}\n"
+                            f"📊 {human_size(uploaded_bytes)} از {human_size(file_size)}"
+                        )
+                    except:
+                        pass
 
-    downloaded = 0
-    lock = asyncio.Lock()
+    dl_task = asyncio.create_task(tg_downloader())
+    ul_task = asyncio.create_task(drive_uploader())
 
-    async def download_part(worker, start_chunk, count):
-        nonlocal downloaded
-        byte_pos = start_chunk * chunk_mb
-        with open(dest_path, "r+b") as wf:
-            wf.seek(byte_pos)
-            async for chunk in worker.stream_media(file_id, limit=count, offset=start_chunk):
-                wf.write(chunk)
-                async with lock:
-                    downloaded += len(chunk)
-                    await progress_callback(min(downloaded, file_size), file_size)
+    done, pending = await asyncio.wait([dl_task, ul_task], return_when=asyncio.FIRST_EXCEPTION)
 
-    tasks = []
-    for i in range(NUM_DL_WORKERS):
-        start_c = i * per_worker
-        if start_c >= total_chunks:
-            break
-        count_c = min(per_worker, total_chunks - start_c)
-        tasks.append(download_part(dl_workers[i], start_c, count_c))
+    for task in pending:
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
 
-    await asyncio.gather(*tasks)
+    for task in done:
+        exc = task.exception()
+        if exc:
+            raise exc
+
+    return final_res
 
 @app.on_message(filters.command("start"))
 async def start_command(client, message):
     welcome = (
-        "👋 **به ربات پرسرعت انتقال و پخش آنلاین گوگل درایو خوش آمدید.**\n\n"
-        "هر فایل یا فیلمی را بفرستید؛ لینک دانلود عمومی و لینک تماشای آنلاین در اختیارتان قرار می‌گیرد."
+        "👋 **به ربات انتقال مستقیم و پرسرعت گوگل درایو خوش آمدید.**\n\n"
+        "فایل‌ها و فیلم‌های خود را تا **۲ گیگابایت** بفرستید تا بدون اشغال فضا، مستقیم آپلود و عمومی شوند."
     )
     keyboard = ReplyKeyboardMarkup([
         ["📂 لیست فایل‌ها"],
@@ -130,11 +170,16 @@ async def start_command(client, message):
 
 @app.on_message(filters.regex("ℹ️ راهنما"))
 async def help_handler(client, message):
-    await message.reply_text("🚀 **راهنما:**\n۱. فایل‌ها و فیلم‌ها را بفرستید تا مستقیم آپلود و عمومی شوند.\n۲. برای فیلم‌ها لینک سایت تماشای آنلاین هم ساخته می‌شود.")
+    await message.reply_text(
+        "🚀 **راهنما:**\n"
+        "۱. هر فایل یا فیلمی (تا ۲ گیگابایت) بفرستید، مستقیم استریم و در گوگل درایو عمومی می‌شود.\n"
+        "۲. اگر چند فایل هم‌زمان بفرستید، به نوبت در صف قرار می‌گیرند.\n"
+        "۳. برای فیلم‌ها دکمه سایت تماشای آنلاین هم ساخته می‌شود."
+    )
 
 @app.on_message(filters.regex("👤 مشخصات سازنده"))
 async def creator_handler(client, message):
-    await message.reply_text("👤 **مشخصات سازنده:**\n👑 **سازنده:** پارسا صمدی\n📬 **ارتباط:** samadyparsa9@gmail.com")
+    await message.reply_text("👤 **مشخصات سازنده:**\n👑 **سازنده:** پارسا صمدی\n📬 **ارتباط:** parsa@qrypty.com")
 
 @app.on_message(filters.regex("📂 لیست فایل‌ها"))
 async def list_files_handler(client, message):
@@ -149,112 +194,90 @@ async def list_files_handler(client, message):
             await status.delete()
             await message.reply_text("📂 **لیست فایل‌های شما:**", reply_markup=InlineKeyboardMarkup(buttons))
         else:
-            await status.edit_text("❌ خطا در دریافت لیست فایل‌ها.")
+            await status.edit_text(f"❌ خطا: {res.get('message', 'نامشخص')}")
     except Exception as e:
         await status.edit_text(f"❌ خطای سیستم: `{str(e)}`")
 
 @app.on_message(filters.document | filters.video | filters.audio)
 async def process_file(client, message):
-    status_msg = await message.reply_text("⏳ **در حال شروع دانلود پرسرعت از تلگرام...**")
-    last_update_time = 0.0
-    file_path = None
+    media = message.document or message.video or message.audio
+    file_size = getattr(media, "file_size", 0) or 0
+    if file_size <= 0:
+        return await message.reply_text("❌ حجم فایل نامعتبر یا خالی است.")
 
-    async def progress(current, total):
-        nonlocal last_update_time
-        now = time.time()
-        if now - last_update_time < 4:
-            return
-        last_update_time = now
+    mime_type = getattr(media, "mime_type", None) or (
+        "video/mp4" if message.video else ("audio/mpeg" if message.audio else "application/octet-stream")
+    )
+    raw_name = getattr(media, "file_name", None) or (
+        f"video_{message.id}.mp4" if message.video else (f"audio_{message.id}.mp3" if message.audio else f"file_{message.id}")
+    )
+    filename = os.path.basename(raw_name)
+
+    if transfer_semaphore.locked():
+        status_msg = await message.reply_text(f"⏳ **فایل `{filename}` در صف انتظار قرار گرفت...**\nبلافاصله بعد از فایل قبلی شروع می‌شود.")
+    else:
+        status_msg = await message.reply_text("🛰️ **در حال آماده‌سازی انتقال مستقیم...**")
+
+    async with transfer_semaphore:
         try:
-            await status_msg.edit_text(
-                f"📥 **در حال دانلود روی سرور...**\n\n"
-                f"{progress_bar(current, total)}\n📊 حجم: {human_size(current)} از {human_size(total)}"
-            )
-        except:
-            pass
+            await status_msg.edit_text("🛰️ **در حال دریافت مجوز آپلود از گوگل...**")
+            init_res = await asyncio.to_thread(gas_request, {
+                "action": "createUploadUrl",
+                "fileName": filename,
+                "mimeType": mime_type
+            })
 
-    try:
-        media = message.document or message.video or message.audio
-        file_size = getattr(media, "file_size", 0) or 0
-        mime_type = getattr(media, "mime_type", None) or (
-            "video/mp4" if message.video else ("audio/mpeg" if message.audio else "application/octet-stream")
-        )
-        raw_name = getattr(media, "file_name", None) or (
-            f"video_{message.id}.mp4" if message.video else (f"audio_{message.id}.mp3" if message.audio else f"file_{message.id}")
-        )
-        filename = os.path.basename(raw_name)
-        file_path = os.path.join("/tmp/downloads", f"{message.id}_{filename}")
+            if init_res.get("status") != "success":
+                raise Exception(f"خطای گوگل اسکریپت: {init_res.get('message', init_res)}")
 
-        if file_size > 8 * 1024 * 1024:
-            try:
-                await parallel_download(media.file_id, file_path, file_size, progress)
-            except Exception:
-                if os.path.exists(file_path):
-                    os.remove(file_path)
-                file_path = await message.download(file_name=file_path, progress=progress)
-        else:
-            file_path = await message.download(file_name=file_path, progress=progress)
+            upload_url = init_res["uploadUrl"]
+            await status_msg.edit_text(f"🚀 **شروع انتقال مستقیم ({human_size(file_size)})...**")
 
-        actual_size = os.path.getsize(file_path)
+            upload_res = await stream_telegram_to_drive(media.file_id, file_size, upload_url, status_msg)
 
-        await status_msg.edit_text("🛰️ **در حال دریافت مجوز آپلود از گوگل...**")
-        init_res = await asyncio.to_thread(gas_request, {
-            "action": "createUploadUrl",
-            "fileName": filename,
-            "mimeType": mime_type
-        })
+            if upload_res and upload_res.status_code in [200, 201]:
+                drive_id = None
+                try:
+                    drive_id = upload_res.json().get("id")
+                except:
+                    match = re.search(r'"id"\s*:\s*"([^"]+)"', upload_res.text)
+                    if match:
+                        drive_id = match.group(1).strip()
 
-        if init_res.get("status") != "success":
-            raise Exception("خطای مجوز گوگل اسکریپت")
-        upload_url = init_res["uploadUrl"]
+                if not drive_id:
+                    return await status_msg.edit_text("❌ خطا: سرور گوگل شناسه معتبری صادر نکرد.")
 
-        await status_msg.edit_text(f"🚀 **در حال آپلود به گوگل درایو...**\n📐 حجم: {human_size(actual_size)}")
-        upload_res = await asyncio.to_thread(upload_in_chunks, upload_url, file_path, actual_size)
+                await asyncio.to_thread(gas_request, {"action": "makePublic", "fileId": drive_id})
 
-        if upload_res.status_code in [200, 201]:
-            drive_id = None
-            try:
-                drive_id = upload_res.json().get("id")
-            except:
-                match = re.search(r'"id"\s*:\s*"([^"]+)"', upload_res.text)
-                if match:
-                    drive_id = match.group(1).strip()
+                drive_link = f"https://drive.google.com/uc?export=download&id={drive_id}"
+                cf_dl_link = f"{CUSTOM_DOMAIN}/dl/{drive_id}"
+                watch_link = f"{CUSTOM_DOMAIN}/watch/{drive_id}"
 
-            if not drive_id:
-                return await status_msg.edit_text("❌ خطا: شناسه فایل صادر نشد.")
+                kb = []
+                if is_video_file(mime_type, filename):
+                    kb.append([InlineKeyboardButton("🎬 تماشای آنلاین فیلم", url=watch_link)])
+                kb.append([InlineKeyboardButton("⚡ دانلود پرسرعت (کلودفلر)", url=cf_dl_link)])
+                kb.append([InlineKeyboardButton("📥 لینک گوگل درایو (عمومی)", url=drive_link)])
+                kb.append([InlineKeyboardButton("❌ حذف فوری فایل", callback_data=f"del_{drive_id}")])
 
-            await asyncio.to_thread(gas_request, {"action": "makePublic", "fileId": drive_id})
+                await status_msg.delete()
+                text = (
+                    f"✅ **فایل با موفقیت آپلود و عمومی شد!**\n\n"
+                    f"📦 نام: `{filename}`\n"
+                    f"📐 حجم: `{human_size(file_size)}`\n\n"
+                    f"🔗 **لینک گوگل درایو (عمومی):**\n`{drive_link}`\n\n"
+                    f"⚡ **لینک پرسرعت:**\n`{cf_dl_link}`"
+                )
+                if is_video_file(mime_type, filename):
+                    text += f"\n\n🎬 **تماشای آنلاین:**\n`{watch_link}`"
 
-            drive_link = f"https://drive.google.com/uc?export=download&id={drive_id}"
-            cf_dl_link = f"{CUSTOM_DOMAIN}/dl/{drive_id}"
-            watch_link = f"{CUSTOM_DOMAIN}/watch/{drive_id}"
-
-            kb = []
-            if is_video_file(mime_type, filename):
-                kb.append([InlineKeyboardButton("🎬 تماشای آنلاین فیلم", url=watch_link)])
-            kb.append([InlineKeyboardButton("⚡ دانلود پرسرعت (کلودفلر)", url=cf_dl_link)])
-            kb.append([InlineKeyboardButton("📥 لینک گوگل درایو (عمومی)", url=drive_link)])
-            kb.append([InlineKeyboardButton("❌ حذف فوری فایل", callback_data=f"del_{drive_id}")])
-
-            await status_msg.delete()
-            text = (
-                f"✅ **فایل با موفقیت آپلود و عمومی شد!**\n\n"
-                f"📦 نام: `{filename}`\n"
-                f"📐 حجم: `{human_size(actual_size)}`\n\n"
-                f"🔗 **لینک گوگل درایو (عمومی):**\n`{drive_link}`\n\n"
-                f"⚡ **لینک پرسرعت:**\n`{cf_dl_link}`"
-            )
-            if is_video_file(mime_type, filename):
-                text += f"\n\n🎬 **تماشای آنلاین:**\n`{watch_link}`"
-
-            await message.reply_text(text, reply_markup=InlineKeyboardMarkup(kb))
-        else:
-            await status_msg.edit_text("❌ گوگل فایل را ریجکت کرد.")
-    except Exception as e:
-        await status_msg.edit_text(f"❌ خطای سیستم: `{str(e)}`")
-    finally:
-        if file_path and os.path.exists(file_path):
-            os.remove(file_path)
+                await message.reply_text(text, reply_markup=InlineKeyboardMarkup(kb))
+            else:
+                await status_msg.edit_text("❌ گوگل فایل را تایید نکرد.")
+        except Exception as e:
+            await status_msg.edit_text(f"❌ خطای سیستم: `{str(e)}`")
+        finally:
+            gc.collect()
 
 @app.on_callback_query(filters.regex(r"^(manage_|back_list)"))
 async def handle_file_management(client, callback_query):
@@ -283,7 +306,7 @@ async def handle_file_management(client, callback_query):
 @app.on_callback_query(filters.regex(r"^del_"))
 async def handle_delete_file(client, callback_query):
     drive_id = callback_query.data.replace("del_", "", 1)
-    await callback_query.answer("⏳ در حال نابودی فایل...")
+    await callback_query.answer("⏳ در حال حذف فایل...")
     try:
         res = await asyncio.to_thread(gas_request, {"action": "deleteFile", "fileId": drive_id})
         if res.get("status") == "success":
@@ -294,17 +317,6 @@ async def handle_delete_file(client, callback_query):
     except Exception as e:
         await callback_query.message.reply_text(f"❌ خطای سیستم: `{str(e)}`")
 
-async def start_bot():
-    await app.start()
-    for w in dl_workers:
-        await asyncio.sleep(0.5)
-        await w.start()
-    print("✅ ربات و کارگرهای دانلود موازی با موفقیت روشن شدند!")
-    await idle()
-    for w in dl_workers:
-        await w.stop()
-    await app.stop()
-
 if __name__ == "__main__":
     threading.Thread(target=run_web_server, daemon=True).start()
-    loop.run_until_complete(start_bot())
+    app.run()
