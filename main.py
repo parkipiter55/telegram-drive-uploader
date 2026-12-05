@@ -51,7 +51,7 @@ KNOWN_EXTS = {
     ".mp3", ".ogg", ".wav", ".flac", ".m4a",
     ".zip", ".rar", ".7z", ".pdf", ".apk", ".exe", ".txt", ".srt", ".jpg", ".png"
 }
-MENU_TEXTS = {"📂 لیست فایل‌ها", "📊 وضعیت حافظه", "ℹ️ راهنما", "👤 مشخصات سازنده"}
+MENU_TEXTS = {"📂 لیست فایل‌ها", "ℹ️ راهنما", "👤 مشخصات سازنده"}
 
 def is_admin(user):
     return user is not None and user.id == ADMIN_ID
@@ -304,7 +304,7 @@ async def start_command(client, message):
         "هر فایل یا فیلمی (تا **۲ گیگابایت**) را بفرستید؛ اول نام دلخواه را می‌پرسیم و بعد مستقیم به گوگل درایو منتقل می‌کنیم."
     )
     keyboard = ReplyKeyboardMarkup([
-        ["📂 لیست فایل‌ها", "📊 وضعیت حافظه"],
+        ["📂 لیست فایل‌ها"],
         ["ℹ️ راهنما", "👤 مشخصات سازنده"]
     ], resize_keyboard=True)
     await message.reply_text(welcome, reply_markup=keyboard)
@@ -323,34 +323,6 @@ async def help_handler(client, message):
 async def creator_handler(client, message):
     if not is_admin(message.from_user): return
     await message.reply_text("👤 **مشخصات سازنده:**\n👑 **سازنده:** پارسا صمدی\n📬 **ارتباط:** samadyparsa9@gmail.com")
-
-@app.on_message(filters.regex("^📊 وضعیت حافظه$"))
-async def quota_handler(client, message):
-    if not is_admin(message.from_user): return
-    status = await message.reply_text("📊 **در حال بررسی فضای گوگل درایو...**")
-    try:
-        res = await asyncio.to_thread(gas_request, {"action": "getQuota"})
-        if res.get("status") != "success":
-            return await status.edit_text(f"❌ خطا: {res.get('message')}")
-        q = res["quota"]
-        limit_b = int(q.get("limit", 0))
-        usage_b = int(q.get("usage", 0))
-        drive_b = int(q.get("usageInDrive", 0))
-        trash_b = int(q.get("usageInDriveTrash", 0))
-        free_b = max(0, limit_b - usage_b) if limit_b else 0
-
-        text = (
-            f"📊 **وضعیت حافظه گوگل درایو**\n\n"
-            f"{progress_bar(usage_b, limit_b) if limit_b else ''}\n\n"
-            f"💾 کل فضا: `{human_size(limit_b) if limit_b else 'نامحدود'}`\n"
-            f"📦 مصرف کل: `{human_size(usage_b)}`\n"
-            f"📁 فایل‌های درایو: `{human_size(drive_b)}`\n"
-            f"🗑️ سطل زباله: `{human_size(trash_b)}`\n"
-            f"🟢 فضای خالی: `{human_size(free_b)}`"
-        )
-        await status.edit_text(text)
-    except Exception as e:
-        await status.edit_text(f"❌ خطا: `{str(e)}`")
 
 @app.on_message(filters.regex("^📂 لیست فایل‌ها$"))
 async def list_files_handler(client, message):
