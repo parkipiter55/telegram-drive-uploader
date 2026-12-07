@@ -24,6 +24,8 @@ SCRIPT_URL = os.environ["SCRIPT_URL"]
 CUSTOM_DOMAIN = os.environ["CUSTOM_DOMAIN"].rstrip("/")
 
 os.makedirs("sessions", exist_ok=True)
+MIN_LIST_SIZE = 2 * 1024 * 1024  # 2 MB
+file_descriptions = {}
 
 api = FastAPI()
 
@@ -331,11 +333,12 @@ async def list_files_handler(client, message):
     try:
         res = await asyncio.to_thread(gas_request, {"action": "listFiles"})
         if res.get("status") == "success":
-            files = res.get("files", [])
+            files = [f for f in res.get("files", []) if int(f.get("size") or 0) >= MIN_LIST_SIZE]
             if not files:
-                return await status.edit_text("📭 **هیچ فایلی یافت نشد.**")
+                return await status.edit_text("📭 **هیچ فایلی بالای ۲ مگابایت یافت نشد.**")
             buttons = []
             for f in files:
+                file_descriptions[f["id"]] = f.get("description") or ""
                 size_txt = human_size(f.get("size", 0))
                 short_name = f['name'][:28] + ("..." if len(f['name']) > 28 else "")
                 buttons.append([InlineKeyboardButton(f"📄 {short_name} ({size_txt})", callback_data=f"manage_{f['id']}"[:64])])
@@ -410,6 +413,21 @@ async def text_state_handler(client, message):
         final_name = sanitize_filename(txt, item["orig_ext"])
         status_msg = await message.reply_text(f"🛰️ **نام `{final_name}` ثبت شد! در حال شروع...**")
         asyncio.create_task(run_upload_job(item, final_name, status_msg))
+
+    elif state["mode"] == "add_desc":
+        drive_id = state["drive_id"]
+        user_state.pop(ADMIN_ID, None)
+        wait_msg = await message.reply_text("⏳ **در حال ذخیره توضیحات در گوگل درایو...**")
+        try:
+            res = await asyncio.to_thread(gas_request, {"action": "setDescription", "fileId": drive_id, "description": txt})
+            if res.get("status") == "success":
+                file_descriptions[drive_id] = txt
+                kb = InlineKeyboardMarkup([[InlineKeyboardButton("🛠️ مشاهده فایل", callback_data=f"manage_{drive_id}"[:64])]])
+                await wait_msg.edit_text(f"✅ **توضیحات با موفقیت در گوگل درایو ذخیره شد!**\n\n📝 {txt}", reply_markup=kb)
+            else:
+                await wait_msg.edit_text(f"❌ خطا در ذخیره توضیحات: {res.get('message', 'نامشخص')}")
+        except Exception as e:
+            await wait_msg.edit_text(f"❌ خطای سیستم: `{str(e)}`")
 
     elif state["mode"] == "lock_pw":
         drive_id = state["drive_id"]
@@ -498,7 +516,7 @@ async def handle_state_buttons(client, callback_query):
     await callback_query.answer("شروع انتقال...")
     asyncio.create_task(run_upload_job(item, item["orig_name"], callback_query.message))
 
-@app.on_callback_query(filters.regex(r"^(exp_|lock_)"))
+@app.on_callback_query(filters.regex(r"^(exp_|lock_|desc_)"))
 async def handle_special_links(client, callback_query):
     if not is_admin(callback_query.from_user):
         return await callback_query.answer("⛔ دسترسی ندارید", show_alert=True)
@@ -517,6 +535,13 @@ async def handle_special_links(client, callback_query):
         await callback_query.answer()
         await callback_query.message.reply_text("🔑 **لطفاً رمز عبور دلخواه برای این فایل را ارسال کنید:**")
 
+    elif data.startswith("desc_"):
+        drive_id = data.replace("desc_", "", 1)
+        user_state[ADMIN_ID] = {"mode": "add_desc", "drive_id": drive_id}
+        await callback_query.answer()
+        kb = InlineKeyboardMarkup([[InlineKeyboardButton("❌ لغو", callback_data="cancel_state")]])
+        await callback_query.message.reply_text("📝 **لطفاً توضیحات مورد نظر برای این فایل را ارسال کنید:**", reply_markup=kb)
+
 @app.on_callback_query(filters.regex(r"^(manage_|back_list)"))
 async def handle_file_management(client, callback_query):
     if not is_admin(callback_query.from_user):
@@ -527,8 +552,12 @@ async def handle_file_management(client, callback_query):
         await callback_query.answer()
         try:
             res = await asyncio.to_thread(gas_request, {"action": "listFiles"})
+            files = [f for f in res.get("files", []) if int(f.get("size") or 0) >= MIN_LIST_SIZE]
+            if not files:
+                return await callback_query.message.edit_text("📭 **هیچ فایلی بالای ۲ مگابایت یافت نشد.**")
             buttons = []
-            for f in res.get("files", []):
+            for f in files:
+                file_descriptions[f["id"]] = f.get("description") or ""
                 size_txt = human_size(f.get("size", 0))
                 short_name = f['name'][:28] + ("..." if len(f['name']) > 28 else "")
                 buttons.append([InlineKeyboardButton(f"📄 {short_name} ({size_txt})", callback_data=f"manage_{f['id']}"[:64])])
@@ -539,6 +568,16 @@ async def handle_file_management(client, callback_query):
 
     drive_id = data.replace("manage_", "", 1)
     await callback_query.answer()
+    if drive_id not in file_descriptions:
+        try:
+            info_res = await asyncio.to_thread(gas_request, {"action": "getFileInfo", "fileId": drive_id})
+            if info_res.get("status") == "success":
+                file_descriptions[drive_id] = (info_res.get("file") or {}).get("description") or ""
+        except:
+            pass
+
+    desc = file_descriptions.get(drive_id) or ""
+    desc_text = f"\n\n📝 **توضیحات:**\n{desc}" if desc else ""
     buttons = InlineKeyboardMarkup([
         [InlineKeyboardButton("🎬 تماشای آنلاین (مخصوص فیلم)", url=f"{CUSTOM_DOMAIN}/watch/{drive_id}")],
         [InlineKeyboardButton("⚡ دانلود پرسرعت (کلودفلر)", url=f"{CUSTOM_DOMAIN}/dl/{drive_id}")],
@@ -547,10 +586,11 @@ async def handle_file_management(client, callback_query):
             InlineKeyboardButton("⏳ لینک زمان‌دار", callback_data=f"exp_{drive_id}"[:64]),
             InlineKeyboardButton("🔐 لینک رمزدار", callback_data=f"lock_{drive_id}"[:64])
         ],
+        [InlineKeyboardButton("📝 افزودن توضیحات", callback_data=f"desc_{drive_id}"[:64])],
         [InlineKeyboardButton("❌ حذف کامل این فایل", callback_data=f"del_{drive_id}"[:64])],
         [InlineKeyboardButton("🔙 بازگشت به لیست فایل‌ها", callback_data="back_list")]
     ])
-    await callback_query.message.edit_text(f"🛠️ **مدیریت فایل**\n\n🆔 شناسه: `{drive_id}`", reply_markup=buttons)
+    await callback_query.message.edit_text(f"🛠️ **مدیریت فایل**\n\n🆔 شناسه: `{drive_id}`{desc_text}", reply_markup=buttons)
 
 @app.on_callback_query(filters.regex(r"^del_"))
 async def handle_delete_file(client, callback_query):
@@ -562,6 +602,7 @@ async def handle_delete_file(client, callback_query):
     try:
         res = await asyncio.to_thread(gas_request, {"action": "deleteFile", "fileId": drive_id})
         if res.get("status") == "success":
+            file_descriptions.pop(drive_id, None)
             buttons = [[InlineKeyboardButton("🔙 بازگشت به لیست فایل‌ها", callback_data="back_list")]]
             await callback_query.message.edit_text("🗑️ **این فایل کاملاً از گوگل درایو حذف شد.**", reply_markup=InlineKeyboardMarkup(buttons))
         else:
